@@ -9,22 +9,7 @@ from rest_framework import status
 
 from .models import Category, Transaction
 from .serializers import CategorySerializer, TransactionSerializer, TransactionFilterSerializer, CategoryFilterSerializer
-
-
-def _is_admin_or_analyst(user):
-    return getattr(user, 'role', None) in ('analyst', 'admin')
-
-
-def _is_owner_or_admin(user, obj):
-    return obj.user == user or getattr(user, 'role', None) == 'admin'
-
-
-def _can_edit_transactions(user, obj=None):
-    if getattr(user, 'role', None) == 'admin':
-        return True
-    if getattr(user, 'role', None) == 'analyst':
-        return obj is None or obj.user == user
-    return False
+from .permissions import IsAdminUser, IsAnalystOrAdmin, IsOwnerOrAdmin, CanEditTransaction, CanModifyCategory
 
 
 @extend_schema(
@@ -55,7 +40,8 @@ def category_list_create(request):
         serializer = CategorySerializer(categories, many=True)
         return Response(serializer.data)
 
-    if not _is_admin_or_analyst(request.user):
+    permission = IsAnalystOrAdmin()
+    if not permission.has_permission(request, category_list_create):
         return Response(
             {'detail': 'Only analyst or admin users can create categories.'},
             status=status.HTTP_403_FORBIDDEN
@@ -64,7 +50,7 @@ def category_list_create(request):
     serializer = CategorySerializer(data=request.data, context={'request': request})
     serializer.is_valid(raise_exception=True)
     is_default = request.data.get('is_default', False)
-    if not getattr(request.user, 'role', None) == 'admin':
+    if not IsAdminUser().has_permission(request, category_list_create):
         is_default = False  
     serializer.save(user=request.user, is_default=is_default)
     return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -81,25 +67,28 @@ def category_list_create(request):
 def category_detail(request, pk):
     category = get_object_or_404(Category, pk=pk)
 
+    permission = CanModifyCategory()
+    if not permission.has_object_permission(request, category_detail, category):
+        return Response(
+            {'detail': 'You do not have permission to perform this action on this category.'},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    # The permission class now handles GET authorization, so we can directly serialize and return
     if request.method == 'GET':
         serializer = CategorySerializer(category)
         return Response(serializer.data)
 
-    if not _is_admin_or_analyst(request.user):
+
+    if not IsAnalystOrAdmin().has_permission(request, category_detail):
         return Response(
             {'detail': 'Only analyst or admin users can modify categories.'},
             status=status.HTTP_403_FORBIDDEN
         )
 
-    if category.user is None and request.user.role != 'admin':
-        return Response(
-            {'detail': 'Default categories may only be modified by an admin.'},
-            status=status.HTTP_403_FORBIDDEN
-        )
-
     if request.method in ('PUT', 'PATCH'):
         data = request.data.copy()
-        if 'is_default' in data and data['is_default'] and request.user.role != 'admin':
+        if 'is_default' in data and data['is_default'] and not IsAdminUser().has_permission(request, category_detail):
             return Response(
                 {'detail': 'Only admins can set categories as default.'},
                 status=status.HTTP_403_FORBIDDEN
@@ -131,7 +120,8 @@ def category_detail(request, pk):
 @permission_classes([IsAuthenticated])
 def transaction_list_create(request):    
     if request.method == 'POST':
-        if not _is_admin_or_analyst(request.user):
+        permission = IsAnalystOrAdmin()
+        if not permission.has_permission(request, transaction_list_create):
             return Response(
                 {'detail': 'Only analyst or admin users can create transactions.'},
                 status=status.HTTP_403_FORBIDDEN
@@ -141,12 +131,9 @@ def transaction_list_create(request):
         serializer.save(user=request.user)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
-    
-    user_role = getattr(request.user, 'role', None)
-    if user_role == 'admin':
-        queryset = Transaction.objects.all()
-    else:
-        queryset = Transaction.objects.filter(user=request.user)
+    queryset = Transaction.objects.filter(user=request.user)
+    if IsAdminUser().has_permission(request, transaction_list_create):
+        queryset = Transaction.objects.all() 
 
     filter_serializer = TransactionFilterSerializer(data=request.query_params)
     filter_serializer.is_valid(raise_exception=True)
@@ -175,15 +162,16 @@ def transaction_list_create(request):
 def transaction_detail(request, pk):
     transaction = get_object_or_404(Transaction, pk=pk)
 
+    permission = CanEditTransaction()
+    if not permission.has_object_permission(request, transaction_detail, transaction):
+        return Response(
+            {'detail': 'You do not have permission to perform this action on this transaction.'},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
     if request.method == 'GET':
         serializer = TransactionSerializer(transaction)
         return Response(serializer.data)
-
-    if not _can_edit_transactions(request.user, transaction):
-        return Response(
-            {'detail': 'Only analyst or admin users can modify transactions.'},
-            status=status.HTTP_403_FORBIDDEN
-        )
 
     if request.method in ('PUT', 'PATCH'):
         serializer = TransactionSerializer(transaction, data=request.data, partial=(request.method == 'PATCH'), context={'request': request})
@@ -194,4 +182,3 @@ def transaction_detail(request, pk):
     if request.method == 'DELETE':
         transaction.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
-

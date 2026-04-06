@@ -4,9 +4,11 @@ from drf_spectacular.utils import extend_schema, OpenApiParameter
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework import status 
 
 from transactions.models import Transaction
-from .serializers import (
+from accounts.models import CustomUser 
+from .serializers import ( 
     AnalyticsFilterSerializer,
     AnalyticsSummarySerializer,
     CategoryBreakdownItemSerializer,
@@ -23,9 +25,20 @@ analytics_filter_parameters = [
 
 
 def _get_transaction_queryset(request):
-    if getattr(request.user, 'role', None) == 'admin':
-        return Transaction.objects.all()
+    # All users, including admins, see their own data by default
     return Transaction.objects.filter(user=request.user)
+
+def _get_admin_transaction_queryset(request, user_id):
+    # Only admins can use this, and it filters by a specific user_id
+    if not request.user.role == 'admin':
+        return Transaction.objects.none() # Non-admins get no data
+
+    try:
+        target_user = CustomUser.objects.get(pk=user_id)
+    except CustomUser.DoesNotExist:
+        return None # Indicate user not found
+
+    return Transaction.objects.filter(user=target_user)
 
 
 def _apply_filters(queryset, validated_data):
@@ -211,4 +224,73 @@ def analytics_recent_activity(request):
     queryset = _get_transaction_queryset(request).order_by('-date', '-created_at')[:5]
     serializer = RecentTransactionSerializer(queryset, many=True)
     return Response({'recent_transactions': serializer.data})
+
+
+@extend_schema(
+    tags=['Analytics (Admin)'],
+    methods=['GET'],
+    parameters=[
+        OpenApiParameter(name='user_id', type=int, required=True, description='ID of the user to get analytics for.'),
+    ] + analytics_filter_parameters,
+    responses=AnalyticsSummarySerializer,
+    description='Admin-only: Summary analytics for a specific user with optional filters.'
+)
+@api_view(['GET'])
+@permission_classes([IsAuthenticated]) 
+def admin_analytics_summary_for_user(request):
+    if not request.user.role == 'admin':
+        return Response(
+            {'detail': 'Only admin users can access this endpoint.'},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    user_id = request.query_params.get('user_id')
+    if not user_id:
+        return Response({'error': 'user_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        user_id = int(user_id)
+    except ValueError:
+        return Response({'error': 'Invalid user_id'}, status=status.HTTP_400_BAD_REQUEST)
+
+    queryset = _get_admin_transaction_queryset(request, user_id)
+    if queryset is None: 
+        return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if not queryset: 
+        pass
+
+    serializer = AnalyticsFilterSerializer(data=request.query_params)
+    serializer.is_valid(raise_exception=True)
+    filters = serializer.validated_data
+
+    queryset = _apply_filters(queryset, filters)
+
+    total_income = queryset.filter(type='income').aggregate(total=Sum('amount'))['total'] or 0
+    total_expense = queryset.filter(type='expense').aggregate(total=Sum('amount'))['total'] or 0
+    balance = total_income - total_expense
+    transaction_count = queryset.count()
+
+    top_categories = (
+        queryset
+        .values('category__name', 'category__type')
+        .annotate(amount=Sum('amount'))
+        .order_by('-amount')[:5]
+    )
+    top_categories_data = [
+        {
+            'category': row['category__name'],
+            'type': row['category__type'],
+            'amount': row['amount'] or 0,
+        }
+        for row in top_categories
+    ]
+
+    response = {
+        'total_income': total_income,
+        'total_expense': total_expense,
+        'balance': balance,
+        'transaction_count': transaction_count,
+        'top_categories': top_categories_data,
+    }
+    return Response(AnalyticsSummarySerializer(response).data)
 
